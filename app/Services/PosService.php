@@ -14,6 +14,8 @@ use App\Models\ServicePrice;
 use App\Models\StockMovement;
 use App\Models\Student;
 use App\Models\User;
+use App\Support\FinanceAccess;
+use App\Support\PosCatalog;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -69,6 +71,11 @@ class PosService
         }
 
         $lines = $this->normalizeLines($lines);
+
+        if ($student === null) {
+            $this->assertNoStudentOnlyServices($lines);
+        }
+
         $priced = $this->priceLines($centerId, $lines);
 
         return DB::transaction(function () use (
@@ -264,9 +271,37 @@ class PosService
 
         $centerBound = in_array($user->role, [Roles::CenterAdmin(), Roles::Cashier()], true);
 
-        if ($centerBound && $user->center_id !== null && (int) $user->center_id !== $centerId) {
+        if (($centerBound && $user->center_id !== null && (int) $user->center_id !== $centerId)
+            || ($user->role === Roles::CityAdmin() && ! FinanceAccess::canUseCenter($user, $centerId))) {
             throw ValidationException::withMessages([
                 'pos' => __('pos.errors.center_mismatch'),
+            ]);
+        }
+    }
+
+    /**
+     * Internet and hall bookings are sold only to a registered student.
+     *
+     * @param  array<int, array{inventory_item_id: ?int, service_id: ?int, quantity: int}>  $lines
+     *
+     * @throws ValidationException
+     */
+    protected function assertNoStudentOnlyServices(array $lines): void
+    {
+        $serviceIds = array_values(array_filter(array_column($lines, 'service_id')));
+
+        if ($serviceIds === []) {
+            return;
+        }
+
+        $service = Service::query()
+            ->whereIn('id', $serviceIds)
+            ->whereIn('reference_column_name', PosCatalog::STUDENT_ONLY_REFERENCES)
+            ->first(['id', 'name']);
+
+        if ($service !== null) {
+            throw ValidationException::withMessages([
+                'pos' => __('pos.errors.student_required', ['service' => $service->name]),
             ]);
         }
     }

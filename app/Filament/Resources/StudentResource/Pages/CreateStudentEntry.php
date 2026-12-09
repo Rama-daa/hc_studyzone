@@ -3,12 +3,9 @@
 namespace App\Filament\Resources\StudentResource\Pages;
 
 use App\Enums\EntryPurpose;
-use Filament\Schemas\Schema;
-use Filament\Schemas\Components\Fieldset;
-use Carbon\Carbon;
-use Filament\Schemas\Components\Grid;
-use Filament\Actions\Action;
+use App\Enums\EntryType;
 use App\Enums\Roles;
+use App\Filament\Resources\EntryResource;
 use App\Filament\Resources\StudentResource;
 use App\Helpers\ServiceHelper;
 use App\Models\Center;
@@ -18,6 +15,9 @@ use App\Models\Service;
 use App\Models\ServiceCategory;
 use App\Models\ServicePrice;
 use App\Models\StudentEntry;
+use App\Services\EntryInvoiceService;
+use Carbon\Carbon;
+use Filament\Actions\Action;
 use Filament\Forms\Components\CheckboxList;
 use Filament\Forms\Components\DateTimePicker;
 use Filament\Forms\Components\Hidden;
@@ -29,6 +29,9 @@ use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\Concerns\InteractsWithRecord;
 use Filament\Resources\Pages\Page;
+use Filament\Schemas\Components\Fieldset;
+use Filament\Schemas\Components\Grid;
+use Filament\Schemas\Schema;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -62,18 +65,23 @@ class CreateStudentEntry extends Page
         $entry = $args['entry'] ?? $args[1] ?? null;
 
         $this->record = $this->resolveRecord($record);
+        abort_unless(StudentResource::canView($this->record), 403);
 
         abort_if(! $this->record->completed_data, 403, 'بيانات الطالب غير مكتملة');
 
         if ($entry) {
-            $this->entryInstance = StudentEntry::where('student_id', $this->record->id)
+            $this->entryInstance = EntryResource::getEloquentQuery()->where('student_id', $this->record->id)
                 ->findOrFail($entry);
+            abort_unless(EntryResource::canEdit($this->entryInstance), 403);
             $this->fillFormForEdit();
         } else {
+            abort_unless(EntryResource::canCreateForStudent($this->record), 403);
+            $entryType = $this->initialEntryType();
+
             $this->form->fill([
-                'center_id' => auth()->user()->center_id,
-                'entry_type' => 1,
-                'purpose' => EntryPurpose::Studying(),
+                'center_id' => $this->initialCenterId(),
+                'entry_type' => $entryType,
+                'purpose' => EntryPurpose::defaultFor($entryType),
                 'entry_time' => now(),
                 'services' => [],
                 'day_services' => [],
@@ -81,9 +89,33 @@ class CreateStudentEntry extends Page
         }
     }
 
+    /** The admission category picked at the point of sale (?entry_type=), else daily. */
+    protected function initialEntryType(): int
+    {
+        return EntryType::tryFrom(request()->integer('entry_type', EntryType::Daily()))?->value
+            ?? EntryType::Daily();
+    }
+
+    protected function initialCenterId(): ?int
+    {
+        $user = Auth::user();
+        $requestedCenter = request()->integer('center_id');
+
+        if ($user->role === Roles::GeneralAdmin() && $requestedCenter > 0
+            && Center::query()->whereKey($requestedCenter)->where('is_active', true)->exists()) {
+            return $requestedCenter;
+        }
+
+        return $user->center_id === null ? null : (int) $user->center_id;
+    }
+
     protected function fillFormForEdit(): void
     {
         $entry = $this->entryInstance;
+
+        // Services paid at the point of sale are not edited here (see save).
+        $entry->setRelation('services', $entry->services()->notFromPointOfSale()
+            ->where('pre_finance', false)->with('service.category')->get());
 
         // Separate day services from regular services
         $dayServiceIds = $entry->services
@@ -197,7 +229,7 @@ class CreateStudentEntry extends Page
                 Fieldset::make('الخدمات المطلوبة')
                     ->schema([
 
-                            CheckboxList::make('day_services')
+                        CheckboxList::make('day_services')
                             ->label(__('general.labels.one_time_daily_services'))
                             ->options(function (callable $get) {
                                 $centerId = $get('center_id')
@@ -259,7 +291,7 @@ class CreateStudentEntry extends Page
                             ->schema([
                                 Grid::make()
                                     ->schema([
-                                            Select::make('category_id')
+                                        Select::make('category_id')
                                             ->label(__('general.labels.category'))
                                             ->placeholder(__('general.labels.select_category_first'))
                                             ->options(function (callable $get) {
@@ -310,7 +342,7 @@ class CreateStudentEntry extends Page
                                                 $set('subtotal', 0);
                                             }),
 
-                                            Select::make('service_id')
+                                        Select::make('service_id')
                                             ->label(__('general.labels.service'))
                                             ->placeholder(__('general.labels.select_category_first'))
                                             ->options(function (callable $get) {
@@ -369,7 +401,7 @@ class CreateStudentEntry extends Page
                                                 }
                                             }),
 
-                                            TextInput::make('amount')
+                                        TextInput::make('amount')
                                             ->label(__('general.labels.quantity'))
                                             ->placeholder('1')
                                             ->numeric()
@@ -464,6 +496,17 @@ class CreateStudentEntry extends Page
 
     public function save(): void
     {
+        abort_unless(StudentResource::canView($this->record)
+            && StudentResource::getEloquentQuery()->whereKey($this->record)->exists(), 403);
+
+        if ($this->entryInstance) {
+            abort_unless(EntryResource::canEdit($this->entryInstance)
+                && EntryResource::getEloquentQuery()->whereKey($this->entryInstance)
+                    ->where('student_id', $this->record->getKey())->exists(), 403);
+        } else {
+            abort_unless(EntryResource::canCreateForStudent($this->record), 403);
+        }
+
         if ($this->saved) {
             return;
         }
@@ -501,7 +544,14 @@ class CreateStudentEntry extends Page
             return;
         }
 
-        $centerId = (int) ($data['center_id'] ?? auth()->user()->center_id);
+        $user = Auth::user();
+        $centerId = (int) ($user->role === Roles::CenterAdmin()
+            ? $user->center_id
+            : ($data['center_id'] ?? $user->center_id));
+
+        if ($user->role === Roles::CityAdmin()) {
+            abort_unless(Center::query()->whereKey($centerId)->where('city_id', $user->city_id)->exists(), 403);
+        }
 
         $services = array_values(array_filter($data['services'] ?? [], fn ($s) => ! empty($s['service_id'])));
         $dayServices = $data['day_services'] ?? [];
@@ -553,8 +603,12 @@ class CreateStudentEntry extends Page
 
             $entry = $this->entryInstance;
 
-            // Delete old services to re-sync them cleanly
-            $entry->services()->delete();
+            // Delete old services to re-sync them cleanly. Services paid at the
+            // point of sale stay: they belong to their POS invoice.
+            $entry->services()->notFromPointOfSale()->where('pre_finance', false)->delete();
+
+            // A daily service already paid at the point of sale is not added twice.
+            $dayServices = array_values(array_diff($dayServices, $entry->services()->pluck('service_id')->all()));
         } else {
             $entry = StudentEntry::create([
                 'student_id' => $this->record->id,
@@ -592,10 +646,13 @@ class CreateStudentEntry extends Page
             ]);
         }
 
+        // The query delete above skips the observer: rebuild the entry invoice.
+        app(EntryInvoiceService::class)->sync($entry);
+
         // ─── NEW: Sync reference_column_name to student_entries ───
 
         // 1. Collect all service IDs that were just saved
-        $allSavedServiceIds = array_unique(array_merge(array_column($services, 'service_id'), $dayServices));
+        $allSavedServiceIds = $entry->services()->pluck('service_id')->unique()->all();
 
         // 2. Fetch all possible reference columns to reset removed ones to false (handles edit scenario)
         $allPossibleColumns = Service::whereNotNull('reference_column_name')
@@ -621,7 +678,7 @@ class CreateStudentEntry extends Page
         }
 
         // 4. Update the StudentEntry record
-        if (!empty($entryUpdates)) {
+        if (! empty($entryUpdates)) {
             $entry->update($entryUpdates);
         }
 

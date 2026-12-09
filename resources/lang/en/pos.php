@@ -23,7 +23,12 @@ return [
         'recipient' => 'Recipient Name',
         'items' => 'Items',
         'student_search' => 'Find a Student',
-        'student_search_placeholder' => 'Type the student name or phone…',
+        'student_search_placeholder' => 'Search by name, surname, or phone…',
+        'beneficiary_type' => 'Customer',
+        'student' => 'Registered student',
+        'walk_in' => 'Walk-in customer',
+        'optional_beneficiary_name' => 'Beneficiary name (optional)',
+        'additional_details' => 'Additional details',
     ],
 
     'discount_types' => [
@@ -36,6 +41,8 @@ return [
     ],
 
     'actions' => [
+        'register_visit' => 'Register visit and add services',
+        'refresh_visit' => 'Check again',
         'collect_and_issue' => 'Collect & Issue',
         'save_unpaid' => 'Save Unpaid',
         'clear' => 'Clear',
@@ -45,6 +52,10 @@ return [
     ],
 
     'messages' => [
+        'student_has_no_visit' => 'This student has no visit today at this center.',
+        'student_has_visit' => 'A visit is registered today at this center.',
+        'register_visit_hint' => 'The visit form opens in a new tab. After saving, return here and choose “Check again”.',
+        'visit_registration_unavailable' => 'Check that the student profile is complete and you have permission to register a visit.',
         'select_center' => 'Select a center first',
         'cart_empty' => 'The invoice is empty — add at least one line',
         'beneficiary_required' => 'The beneficiary name is required',
@@ -52,14 +63,51 @@ return [
         'saved_unpaid' => 'Invoice #:number saved as unpaid',
         'allocation_recorded' => 'Team allocation recorded and deducted from stock',
         'failed' => 'The operation could not be completed',
-        'no_students_found' => 'No matching student — type the name manually below',
+        'no_students_found' => 'No matching student. Try the first name and surname, or search by phone.',
+        'select_student' => 'Select a student from the search results.',
+        'refine_student_search' => 'Add a surname to narrow the results.',
+        'student_only' => 'Internet, hall bookings and admissions are for registered students only — find the student.',
+        'printing_prefers_student' => 'Printing is better linked to a registered student. You can still record it for a walk-in customer.',
+    ],
+
+    'new_student' => [
+        'register' => 'Register a new student',
+        'hint' => 'The student form opens in a new tab and this invoice stays as it is. After saving, come back and search for the student here.',
+        'no_permission' => 'You may not add students — ask an administrator to register the student, then search again.',
+    ],
+
+    'rules' => [
+        'student_only_badge' => 'Registered student only',
+    ],
+
+    'admission' => [
+        'tab_hint' => 'Pick the admission category, then find the student (even one with no visit yet). The fee is recorded on the visit itself, not on this invoice.',
+        'price_on_form' => 'Priced on the visit form',
+        'selected' => 'Admission: :type',
+        'pick_student' => 'Find the registered student in the search below.',
+        'register_hint' => 'The visit form opens in a new tab with this center and category. After saving, come back and choose “Check again”.',
+        'register' => 'Register :type admission',
+        'cancel' => 'Cancel admission',
     ],
 
     'unpaid' => [
         'empty' => 'No unpaid invoices',
     ],
 
+    'entry' => [
+        'drinks' => 'Purchased drinks',
+        'has_entry_today' => 'Has an entry today — services are added to it automatically',
+        'no_entry_today' => 'No entry today',
+        'confirm_heading' => 'Warning: This transaction is not linked to a visit',
+        'confirm_no_entry' => 'There is no visit for this customer today at this center. Continue without linking this transaction to a visit?',
+        'confirm_submit' => 'Continue without an entry',
+    ],
+
     'errors' => [
+        'daily_service_quantity' => 'A daily service is recorded once with a quantity of one.',
+        'entry_has_sales' => 'This entry has paid sales. Cancel the linked invoices before deleting it or changing its date or center.',
+        'already_on_entry' => '":service" is already on the student\'s entry today — nothing was done.',
+        'entry_service_from_pos' => 'This service was paid at the point of sale — cancel its invoice there to change it.',
         'month_locked' => 'This month is locked for accounting; no sales or hand-outs are allowed in it.',
         'empty_lines' => 'The operation cannot be completed without any lines.',
         'invalid_line' => 'One of the lines is invalid — each line must reference exactly one item or service.',
@@ -71,6 +119,7 @@ return [
         'insufficient_stock' => 'Requested quantity of ":item" is not available in stock (available: :available).',
         'student_not_found' => 'The selected student does not exist.',
         'center_mismatch' => 'You may only perform sales operations for your own center.',
+        'student_required' => '":service" is sold only to a registered student — select the student.',
     ],
 
     'notes' => [

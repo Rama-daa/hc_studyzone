@@ -4,10 +4,11 @@ namespace App\Filament\Resources;
 
 use App\Enums\ExpenseType;
 use App\Enums\Roles;
+use App\Enums\UserPermission;
+use App\Filament\Concerns\AuthorizesThroughCanMethods;
 use App\Filament\Resources\ExpenseResource\Pages\CreateExpense;
 use App\Filament\Resources\ExpenseResource\Pages\EditExpense;
 use App\Filament\Resources\ExpenseResource\Pages\ListExpenses;
-use App\Models\Center;
 use App\Models\Expense;
 use App\Models\InventoryItem;
 use App\Models\LockedMonth;
@@ -27,6 +28,7 @@ use Filament\Forms\Components\TextInput;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Utilities\Get;
+use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
@@ -40,6 +42,8 @@ use Illuminate\Support\Facades\Auth;
 
 class ExpenseResource extends Resource
 {
+    use AuthorizesThroughCanMethods;
+
     protected static ?string $model = Expense::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-banknotes';
@@ -88,7 +92,7 @@ class ExpenseResource extends Resource
     public static function form(Schema $schema): Schema
     {
         $user = Auth::user();
-        $isGeneralAdmin = $user->role === Roles::GeneralAdmin();
+        $canSelectCenter = in_array($user->role, [Roles::GeneralAdmin(), Roles::CityAdmin()], true);
 
         return $schema
             ->components([
@@ -125,15 +129,16 @@ class ExpenseResource extends Resource
 
                         Select::make('center_id')
                             ->label(__('finance.labels.center'))
-                            ->options(fn () => Center::query()->where('is_active', true)->pluck('name', 'id'))
+                            ->options(fn () => FinanceAccess::centerQuery($user)->where('is_active', true)->pluck('name', 'id'))
                             ->searchable()
                             ->preload()
-                            ->required($isGeneralAdmin)
-                            ->visible($isGeneralAdmin)
+                            ->required($canSelectCenter)
+                            ->visible($canSelectCenter)
                             // Changing a recorded expense's center would desync
                             // the shift totals it was captured into.
                             ->disabledOn('edit')
-                            ->live(),
+                            ->live()
+                            ->afterStateUpdated(fn (Set $set) => $set('warehouse_items', [])),
 
                         Textarea::make('note')
                             ->label(__('finance.labels.note'))
@@ -165,8 +170,8 @@ class ExpenseResource extends Resource
                             ->schema([
                                 Select::make('inventory_item_id')
                                     ->label(__('finance.labels.item'))
-                                    ->options(function (Get $get) use ($user, $isGeneralAdmin): array {
-                                        $centerId = $isGeneralAdmin
+                                    ->options(function (Get $get) use ($user, $canSelectCenter): array {
+                                        $centerId = $canSelectCenter
                                             ? $get('../../center_id')
                                             : $user->center_id;
 
@@ -175,7 +180,7 @@ class ExpenseResource extends Resource
                                         }
 
                                         return InventoryItem::query()
-                                            ->where('center_id', $centerId)
+                                            ->whereIn('center_id', FinanceAccess::centerQuery($user)->whereKey($centerId)->select('id'))
                                             ->where('is_active', true)
                                             ->orderBy('name')
                                             ->pluck('name', 'id')
@@ -284,7 +289,7 @@ class ExpenseResource extends Resource
 
                 SelectFilter::make('center_id')
                     ->label(__('finance.labels.center'))
-                    ->options(fn () => Center::query()->pluck('name', 'id'))
+                    ->options(fn () => FinanceAccess::centerQuery($user)->pluck('name', 'id'))
                     ->searchable()
                     ->multiple()
                     ->hidden($isCenterAdmin)
@@ -313,7 +318,8 @@ class ExpenseResource extends Resource
                     ->icon('heroicon-o-paper-clip')
                     ->url(fn (Expense $record): string => route('expenses.receipt', $record))
                     ->openUrlInNewTab()
-                    ->visible(fn (Expense $record): bool => filled($record->receipt_path)),
+                    ->visible(fn (Expense $record): bool => filled($record->receipt_path)
+                        && FinanceAccess::permits(UserPermission::DownloadExpenseReceipt)),
 
                 EditAction::make(),
 
@@ -321,8 +327,8 @@ class ExpenseResource extends Resource
             ])
             ->toolbarActions([
                 BulkActionGroup::make([
-                    DeleteBulkAction::make()->visible(fn () => $isGeneralAdmin),
-                ])->visible(fn () => $isGeneralAdmin),
+                    DeleteBulkAction::make(),
+                ]),
             ])
             ->checkIfRecordIsSelectableUsing(fn ($record) => ! LockedMonth::isLocked($record->date));
     }
@@ -346,46 +352,31 @@ class ExpenseResource extends Resource
 
     public static function canViewAny(): bool
     {
-        return FinanceAccess::allowed() && in_array(Auth::user()->role, [
-            Roles::GeneralAdmin(),
-            Roles::CityAdmin(),
-            Roles::CenterAdmin(),
-            Roles::Observer(),
-            Roles::Cashier(),
-        ], true);
+        return FinanceAccess::permits(UserPermission::ViewExpenses);
     }
 
     public static function canCreate(): bool
     {
-        return FinanceAccess::allowed() && in_array(Auth::user()->role, [
-            Roles::GeneralAdmin(),
-            Roles::CenterAdmin(),
-            Roles::Cashier(),
-        ], true);
+        return FinanceAccess::permits(UserPermission::CreateExpense);
     }
 
     public static function canEdit(Model $record): bool
     {
-        $role = Auth::user()->role;
-
-        if (! FinanceAccess::allowed() || ! in_array($role, [Roles::GeneralAdmin(), Roles::CenterAdmin()], true)) {
-            return false;
-        }
-
-        // A closed shift is immutable; corrections happen as later movements.
-        if ($record->shift && ! $record->shift->isOpen()) {
-            return false;
-        }
-
-        return ! LockedMonth::isLocked($record->date);
+        return FinanceAccess::permits(UserPermission::EditExpense) && static::isMutable($record);
     }
 
     public static function canDelete(Model $record): bool
     {
-        if (! FinanceAccess::allowed() || Auth::user()->role !== Roles::GeneralAdmin()) {
-            return false;
-        }
+        return FinanceAccess::permits(UserPermission::DeleteExpense) && static::isMutable($record);
+    }
 
+    public static function canDeleteAny(): bool
+    {
+        return FinanceAccess::permits(UserPermission::DeleteExpense);
+    }
+
+    private static function isMutable(Model $record): bool
+    {
         // A closed shift is immutable; corrections happen as later movements.
         if ($record->shift && ! $record->shift->isOpen()) {
             return false;

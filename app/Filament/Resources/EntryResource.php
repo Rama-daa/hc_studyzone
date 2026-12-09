@@ -6,11 +6,13 @@ use App\Enums\EntryPurpose;
 use App\Enums\Gender;
 use App\Enums\Religion;
 use App\Enums\Roles;
+use App\Enums\UserPermission;
 use App\Filament\Exports\EntryExporter;
 use App\Filament\Resources\EntryResource\Pages\AddEntryServices;
 use App\Filament\Resources\EntryResource\Pages\EditEntry;
 use App\Filament\Resources\EntryResource\Pages\ListEntries;
 use App\Filament\Resources\EntryResource\Pages\ViewEntry;
+use App\Filament\Resources\EntryResource\RelationManagers\PurchasedDrinksRelationManager;
 use App\Filament\Resources\EntryResource\RelationManagers\ServicesRelationManager;
 use App\Filament\Resources\EntryResource\Widgets\EntryStats;
 use App\Filament\Resources\EntryResource\Widgets\EntryTypeChart;
@@ -73,6 +75,7 @@ class EntryResource extends Resource
         $query = parent::getEloquentQuery()->with([
             'student.studentEducations',
             'center.city',
+            'services.service',
         ]);
 
         return match (true) {
@@ -176,7 +179,8 @@ class EntryResource extends Resource
                 TextColumn::make('entry_type')
                     ->label(__('general.labels.entry_type'))
                     ->sortable()
-                    ->formatStateUsing(fn ($state) => __('general.entry-types.'.$state)),
+                    ->formatStateUsing(fn ($state, $record) => \App\Support\MonthlySubscription::typeLabel((int) $state, $record->monthly_status ?? null))
+                    ->color(fn ($record): ?string => ($record->monthly_status ?? null) === \App\Support\MonthlySubscription::COVERED ? 'info' : null),
 
                 TextColumn::make('purpose')
                     ->label(__('general.labels.purpose'))
@@ -193,9 +197,13 @@ class EntryResource extends Resource
 
                 CheckboxColumn::make('use_internet')
                     ->label(__('general.labels.internet-service'))
-                    ->disabled(fn ($record) => ! ServiceHelper::centerHasInternetService($record->center_id) || LockedMonth::isLocked($record->entry_time))
+                    ->disabled(fn ($record) => ! static::canEdit($record) || ! ServiceHelper::centerHasInternetService($record->center_id))
                     ->extraAttributes(fn ($record) => ServiceHelper::centerHasInternetService($record->center_id) ? [] : ['class' => 'hidden'])
-                    ->updateStateUsing(fn ($record, $state) => ServiceHelper::toggleInternetService($record, (bool) $state)),
+                    ->updateStateUsing(function ($record, $state) {
+                        abort_unless(static::canEdit($record), 403);
+
+                        return ServiceHelper::toggleInternetService($record, (bool) $state);
+                    }),
 
                 TextColumn::make('student.studentEducations.level')
                     ->label(__('general.labels.education_level'))
@@ -243,6 +251,16 @@ class EntryResource extends Resource
                 TextColumn::make('services_list')
                     ->label(__('general.labels.provided_services'))
                     ->formatStateUsing(fn ($record) => $record->services_list ?? '-')
+                    ->toggleable(),
+
+                TextColumn::make('admission_fee')
+                    ->label(__('general.admission_categories.entry_fee'))
+                    ->state(fn ($record): string => match (true) {
+                        $record->monthly_status === \App\Support\MonthlySubscription::COVERED => __('general.admission_categories.covered_short'),
+                        $record->admission_fee !== null => $record->admission_fee.' SYP',
+                        default => '-',
+                    })
+                    ->extraAttributes(['class' => 'donor-hide'])
                     ->toggleable(),
 
                 TextColumn::make('total_amount')
@@ -304,6 +322,15 @@ class EntryResource extends Resource
                     ->searchable()
                     ->multiple()
                     ->preload()
+                    ->columnSpan(1),
+
+                SelectFilter::make('monthly_status')
+                    ->label(__('general.admission_categories.subscription_filter'))
+                    ->options([
+                        \App\Support\MonthlySubscription::CHARGED => __('general.admission_categories.monthly_charged'),
+                        \App\Support\MonthlySubscription::COVERED => __('general.admission_categories.monthly_covered'),
+                    ])
+                    ->visible(fn (): bool => \Illuminate\Support\Facades\Schema::hasColumn('student_entries', 'monthly_status'))
                     ->columnSpan(1),
 
                 SelectFilter::make('purpose')
@@ -461,11 +488,11 @@ class EntryResource extends Resource
                     ->label('')
                     ->icon('heroicon-o-shopping-cart')
                     ->url(fn ($record) => EntryResource::getUrl('add-services', ['record' => $record]))
-                    ->disabled(fn ($record) => LockedMonth::isLocked($record->entry_time)),
+                    ->visible(fn (Model $record): bool => static::canEdit($record) && (bool) auth()->user()?->hasPermission(UserPermission::AddEntryService)),
 
                 EditAction::make()
                     ->label('')
-                    ->hidden(fn () => $isObserver)
+                    ->authorize(fn (Model $record): bool => static::canEdit($record))
                     ->disabled(fn ($record) => ! $record->student->completed_data)
                     ->tooltip(fn ($record) => ! $record->student->completed_data
                         ? __('general.labels.create_entry_disabled_tooltip')
@@ -473,15 +500,17 @@ class EntryResource extends Resource
 
                 DeleteAction::make()
                     ->label('')
-                    ->hidden(fn () => $isObserver),
+                    ->authorize(fn (Model $record): bool => static::canDelete($record)),
             ])
             ->toolbarActions([
                 ExportBulkAction::make()
+                    ->visible(fn (): bool => (bool) auth()->user()?->hasPermission(UserPermission::ExportEntries))
                     ->exporter(EntryExporter::class)
                     ->formats([ExportFormat::Xlsx]),
                 BulkActionGroup::make([
                     DeleteBulkAction::make()
-                        ->hidden(fn () => $isObserver),
+                        ->authorize(fn (): bool => static::canDeleteAny())
+                        ->authorizeIndividualRecords(fn (Model $record): bool => static::canDelete($record)),
                 ])->hidden(fn () => $isObserver),
             ])
             ->paginated([20, 50, 100, 200]);
@@ -491,6 +520,7 @@ class EntryResource extends Resource
     {
         return [
             ServicesRelationManager::class,
+            PurchasedDrinksRelationManager::class,
         ];
     }
 
@@ -515,35 +545,33 @@ class EntryResource extends Resource
 
     public static function canViewAny(): bool
     {
-        // Explicit allow-list: new roles (e.g. Cashier) stay out unless added here.
-        return in_array(auth()->user()->role, [
-            Roles::GeneralAdmin(),
-            Roles::CityAdmin(),
-            Roles::CenterAdmin(),
-            Roles::MealAdmin(),
-            Roles::Observer(),
-        ], true);
+        return auth()->user()?->hasPermission(UserPermission::ViewEntries) ?? false;
+    }
+
+    public static function canView(Model $record): bool
+    {
+        return static::canViewAny();
     }
 
     public static function canEdit(Model $record): bool
     {
-        $role = auth()->user()->role;
-
-        if (! in_array($role, [Roles::GeneralAdmin(), Roles::CityAdmin(), Roles::CenterAdmin()], true)) {
-            return false;
-        }
-
-        return ! LockedMonth::isLocked($record->entry_time);
+        return static::canView($record) && auth()->user()->hasPermission(UserPermission::EditEntry)
+            && ! LockedMonth::isLocked($record->entry_time);
     }
 
     public static function canDelete(Model $record): bool
     {
-        $role = auth()->user()->role;
+        return static::canView($record) && auth()->user()->hasPermission(UserPermission::DeleteEntry)
+            && ! LockedMonth::isLocked($record->entry_time);
+    }
 
-        if (! in_array($role, [Roles::GeneralAdmin(), Roles::CityAdmin(), Roles::CenterAdmin()], true)) {
-            return false;
-        }
+    public static function canDeleteAny(): bool
+    {
+        return static::canViewAny() && auth()->user()->hasPermission(UserPermission::DeleteEntry);
+    }
 
-        return ! LockedMonth::isLocked($record->entry_time);
+    public static function canCreateForStudent(Model $student): bool
+    {
+        return StudentResource::canView($student) && auth()->user()->hasPermission(UserPermission::CreateEntry);
     }
 }

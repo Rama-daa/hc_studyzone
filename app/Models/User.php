@@ -3,6 +3,7 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
+use App\Enums\UserPermission;
 use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
 use Filament\Panel;
@@ -16,16 +17,27 @@ use Spatie\Activitylog\Traits\LogsActivity;
 class User extends Authenticatable implements FilamentUser
 {
     /** @use HasFactory<UserFactory> */
-    use HasFactory, Notifiable,LogsActivity;
+    use HasFactory, LogsActivity,Notifiable;
+
+    protected static function booted(): void
+    {
+        static::updating(function (User $user): void {
+            if ($user->isDirty('role')) {
+                $user->permission_overrides = null;
+            }
+        });
+    }
 
     public function getActivitylogOptions(): LogOptions
     {
         return LogOptions::defaults()
             ->logAll()
-            ->useLogName(config('activitylog.default_log_name'))
-            ->dontLogIfAttributesChangedOnly(['remember_token']);
-        // Chain fluent methods for configuration options
+            ->logExcept(['password', 'remember_token'])
+            ->logOnlyDirty()
+            ->dontSubmitEmptyLogs()
+            ->useLogName(config('activitylog.default_log_name'));
     }
+
     public function getLogNameToUse(string $eventName = ''): string
     {
         return config('activitylog.default_log_name');
@@ -67,7 +79,26 @@ class User extends Authenticatable implements FilamentUser
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'permission_overrides' => 'array',
         ];
+    }
+
+    public function hasPermission(UserPermission $permission): bool
+    {
+        $role = (int) $this->role;
+        $overrides = $this->permission_overrides ?? [];
+
+        if (UserPermission::supportsOverrides($role) && ($overrides['role'] ?? null) === $role) {
+            $individual = $overrides['permissions'][$permission->value] ?? null;
+
+            if (is_bool($individual)) {
+                return $individual;
+            }
+        }
+
+        $rolePermissions = once(fn (): array => RolePermission::overridesFor((int) $this->role));
+
+        return $rolePermissions[$permission->value] ?? $permission->defaultFor($role);
     }
 
     public function city(): BelongsTo
@@ -85,6 +116,7 @@ class User extends Authenticatable implements FilamentUser
     {
         return true;
     }
+
     public function canAccessFilament(): bool
     {
         return true;

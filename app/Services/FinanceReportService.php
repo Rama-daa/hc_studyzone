@@ -4,18 +4,30 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Enums\EntryType;
 use App\Enums\ExpenseType;
 use App\Enums\InvoiceStatus;
-use App\Filament\Pages\PointOfSale;
+use App\Support\MonthlySubscription;
+use App\Support\PosCatalog;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class FinanceReportService
 {
-    /** Mirror of PointOfSale::CATEGORY_TABS so reports and POS agree on sales categories. */
-    public const SALES_CATEGORIES = PointOfSale::CATEGORY_TABS;
+    /** Names match the default categories in CategorySeeder. */
+    public const SALES_CATEGORIES = ['خدمة يومية', 'خدمة ساعية', 'خدمة ورقية'];
+
+    public const UNCLASSIFIED_INCOME = 'unclassified_income';
+
+    /** Admission fees recorded on the entries themselves, not on invoices. */
+    public const ADMISSION_DAILY = 'admission_daily';
+
+    public const ADMISSION_MONTHLY = 'admission_monthly';
+
+    public const ADMISSION_CATEGORIES = [self::ADMISSION_DAILY, self::ADMISSION_MONTHLY];
 
     /** Bucket for invoice lines whose item/service carries no category. */
     protected const UNCATEGORIZED = 'أخرى';
@@ -150,9 +162,15 @@ class FinanceReportService
 
             // A sales-category filter reports the gross line totals of that
             // category; otherwise income is the invoice total net of discount.
-            $income = $this->isSalesCategory($filters['category'])
-                ? (int) $query->sum('invoice_items.line_total')
-                : (int) $query->sum('invoices.total');
+            if ($this->includesInvoiceIncome($filters)) {
+                $income = $this->isSalesCategory($filters['category'])
+                    ? (int) $query->sum('invoice_items.line_total')
+                    : (int) $query->sum('invoices.total');
+            }
+
+            foreach ($this->admissionKinds($filters) as $kind => $column) {
+                $income += (int) $this->admissionQuery($filters, $kind)->sum($column);
+            }
         }
 
         $expenses = 0;
@@ -182,7 +200,7 @@ class FinanceReportService
 
         $parts = [];
 
-        if ($this->includesIncome($filters)) {
+        if ($this->includesInvoiceIncome($filters)) {
             $query = $this->incomeQuery($filters);
 
             if ($this->isSalesCategory($filters['category'])) {
@@ -212,6 +230,22 @@ class FinanceReportService
             }
 
             $parts[] = $query;
+        }
+
+        foreach ($this->admissionKinds($filters) as $kind => $column) {
+            // One row per center per day, so thousands of visits stay readable.
+            $parts[] = $this->admissionQuery($filters, $kind)
+                ->selectRaw(
+                    "DATE({$prefix}student_entries.entry_time) as date,"
+                    ." 'income' as kind,"
+                    ." '—' as reference,"
+                    .' CONCAT(?, COUNT(*)) as description,'
+                    .' ? as category,'
+                    ." {$prefix}student_entries.center_id as center_id,"
+                    ." SUM({$prefix}student_entries.{$column}) as amount",
+                    [__('reports.admission.'.$kind.'_description'), __('reports.admission.'.$kind)],
+                )
+                ->groupByRaw("DATE({$prefix}student_entries.entry_time), {$prefix}student_entries.center_id");
         }
 
         if ($this->includesExpenses($filters)) {
@@ -261,6 +295,285 @@ class FinanceReportService
     }
 
     /**
+     * What was sold in [from, to], laid out like the old Java "أرشيف المواد"
+     * report: one row per item / service / admission type with its quantity
+     * and total, grouped into the point-of-sale tabs. It never names a
+     * student or a customer.
+     *
+     * Rows are gross line totals; invoice discounts are reported apart, so
+     * gross - discounts equals the income in unifiedTotals().
+     *
+     * @param  array{from?: ?string, to?: ?string, center_ids?: int[]}  $filters
+     * @return array{
+     *     groups: list<array{name: string, rows: list<object{name: string, unit: string, price: ?int, quantity: int, total: int}>, quantity: int, total: int}>,
+     *     entries: array{count: int, total: int, free: int},
+     *     food: int, drinks: int, other: int, gross: int, discounts: int, net: int
+     * }
+     */
+    public function materialsArchive(array $filters): array
+    {
+        $filters = $this->normalizeFilters($filters);
+
+        /** @var array<string, array<string, object>> $groups group => row key => row */
+        $groups = [];
+
+        foreach ($this->soldLines($filters) as $line) {
+            $key = $line->name."\0".$line->unit."\0".$line->price;
+            $existing = $groups[$line->group][$key] ?? null;
+
+            if ($existing !== null) {
+                $existing->quantity += $line->quantity;
+                $existing->total += $line->total;
+
+                continue;
+            }
+
+            $groups[$line->group][$key] = (object) [
+                'name' => $line->name,
+                'unit' => $line->unit,
+                'price' => $line->price,
+                'quantity' => $line->quantity,
+                'total' => $line->total,
+            ];
+        }
+
+        // Imported invoices may carry a total without (all of) their lines;
+        // that remainder gets its own row so the archive still adds up to
+        // the invoice income.
+        $lineGross = 0;
+
+        foreach ($groups as $rows) {
+            $lineGross += array_sum(array_column($rows, 'total'));
+        }
+
+        $discounts = (int) $this->paidInvoices($filters)->sum('invoices.discount');
+        $unitemized = (int) $this->paidInvoices($filters)->sum('invoices.total') + $discounts - $lineGross;
+
+        if ($unitemized !== 0) {
+            $groups[self::UNCATEGORIZED]["\0unitemized"] = (object) [
+                'name' => __('reports.archive.unitemized'),
+                'unit' => __('reports.archive.invoice'),
+                'price' => null,
+                'quantity' => $this->paidInvoices($filters)
+                    ->whereNotExists(fn (Builder $q) => $q->from('invoice_items')->whereColumn('invoice_items.invoice_id', 'invoices.id'))
+                    ->count(),
+                'total' => $unitemized,
+            ];
+        }
+
+        $entries = $this->entryRows($filters);
+
+        $entryTotals = ['count' => 0, 'total' => 0, 'free' => 0];
+
+        foreach ($entries as $type => $row) {
+            $entryTotals['count'] += $row->quantity;
+            $entryTotals['total'] += $row->total;
+
+            if ($type === EntryType::Free()) {
+                $entryTotals['free'] += $row->quantity;
+            }
+        }
+
+        // Admissions always lead, as on the Java report and the POS tabs.
+        $ordered = [];
+
+        if ($entries !== []) {
+            $ordered[PosCatalog::ADMISSIONS] = array_values($entries);
+        }
+
+        $fixed = array_flip(PosCatalog::TABS);
+
+        uksort($groups, function (string $a, string $b) use ($fixed): int {
+            $rank = fn (string $group): int => $group === self::UNCATEGORIZED ? PHP_INT_MAX : ($fixed[$group] ?? count($fixed));
+
+            return [$rank($a), $a] <=> [$rank($b), $b];
+        });
+
+        foreach ($groups as $name => $rows) {
+            $rows = array_values($rows);
+            usort($rows, fn (object $a, object $b): int => [$a->name, $a->price] <=> [$b->name, $b->price]);
+            $ordered[$name] = array_merge($ordered[$name] ?? [], $rows);
+        }
+
+        $result = [];
+        $food = 0;
+        $drinks = 0;
+        $gross = 0;
+
+        foreach ($ordered as $name => $rows) {
+            $total = array_sum(array_column($rows, 'total'));
+
+            $result[] = [
+                'name' => (string) $name,
+                'rows' => $rows,
+                'quantity' => array_sum(array_column($rows, 'quantity')),
+                'total' => $total,
+            ];
+
+            $gross += $total;
+
+            if ($name === PosCatalog::FOOD) {
+                $food = $total;
+            } elseif ($name === PosCatalog::DRINKS) {
+                $drinks = $total;
+            }
+        }
+
+        return [
+            'groups' => $result,
+            'entries' => $entryTotals,
+            'food' => $food,
+            'drinks' => $drinks,
+            'other' => $gross - $food - $drinks,
+            'gross' => $gross,
+            'discounts' => $discounts,
+            'net' => $gross - $discounts,
+        ];
+    }
+
+    /**
+     * Paid invoice lines in the range, summed per item or service and price.
+     *
+     * @param  array{from: ?string, to: ?string, center_ids: int[]}  $filters
+     * @return list<object{group: string, name: string, unit: string, price: int, quantity: int, total: int}>
+     */
+    protected function soldLines(array $filters): array
+    {
+        $prefix = DB::getTablePrefix();
+
+        $columns = [
+            'invoice_items.inventory_item_id',
+            'invoice_items.service_id',
+            'invoice_items.unit_price',
+            'inventory_items.name',
+            'inventory_items.category',
+            'inventory_items.unit',
+            'services.name',
+            'services.reference_column_name',
+            'service_categories.name',
+            'service_categories.unit',
+        ];
+
+        $rows = $this->paidInvoices($filters)
+            ->join('invoice_items', 'invoice_items.invoice_id', '=', 'invoices.id')
+            ->leftJoin('inventory_items', 'inventory_items.id', '=', 'invoice_items.inventory_item_id')
+            ->leftJoin('services', 'services.id', '=', 'invoice_items.service_id')
+            ->leftJoin('service_categories', 'service_categories.id', '=', 'services.category_id')
+            ->selectRaw(
+                "{$prefix}invoice_items.inventory_item_id as item_id,"
+                ." {$prefix}invoice_items.service_id as service_id,"
+                ." {$prefix}invoice_items.unit_price as price,"
+                ." {$prefix}inventory_items.name as item_name,"
+                ." {$prefix}inventory_items.category as item_category,"
+                ." {$prefix}inventory_items.unit as item_unit,"
+                ." {$prefix}services.name as service_name,"
+                ." {$prefix}services.reference_column_name as service_reference,"
+                ." {$prefix}service_categories.name as service_category,"
+                ." {$prefix}service_categories.unit as service_unit,"
+                ." SUM({$prefix}invoice_items.quantity) as quantity,"
+                ." SUM({$prefix}invoice_items.line_total) as total",
+            )
+            ->groupBy($columns)
+            ->get();
+
+        return $rows->map(function (object $row): object {
+            $isItem = $row->item_id !== null;
+
+            if ($isItem) {
+                $group = PosCatalog::tabForItem($row->item_category) ?? self::UNCATEGORIZED;
+                $unitKey = 'inventory.units.'.$row->item_unit;
+                $unit = $row->item_unit === null ? '—' : (trans()->has($unitKey) ? __($unitKey) : (string) $row->item_unit);
+            } else {
+                $group = $row->service_id !== null
+                    ? PosCatalog::tabForService($row->service_reference, $row->service_category)
+                    : self::UNCATEGORIZED;
+                $unit = trim((string) $row->service_unit);
+                $unitKey = 'general.services_module.units.'.$unit;
+                $unit = $unit === '' ? '—' : (trans()->has($unitKey) ? __($unitKey) : $unit);
+            }
+
+            return (object) [
+                'group' => $group,
+                'name' => (string) ($isItem ? $row->item_name : ($row->service_name ?? self::UNCATEGORIZED)),
+                'unit' => $unit,
+                'price' => (int) $row->price,
+                'quantity' => (int) $row->quantity,
+                'total' => (int) $row->total,
+            ];
+        })->values()->all();
+    }
+
+    /**
+     * Visits in the range per entry type, with the admission fees they paid
+     * (the same fees unifiedTotals counts as income).
+     *
+     * @param  array{from: ?string, to: ?string, center_ids: int[]}  $filters
+     * @return array<int, object{name: string, unit: string, price: ?int, quantity: int, total: int}> entry type => row
+     */
+    protected function entryRows(array $filters): array
+    {
+        $prefix = DB::getTablePrefix();
+        $daily = Schema::hasColumn('student_entries', 'daily_admission_fee')
+            ? "SUM(COALESCE({$prefix}student_entries.daily_admission_fee, 0))"
+            : '0';
+        $monthly = Schema::hasColumn('student_entries', 'monthly_admission_fee')
+            ? "SUM(CASE WHEN {$prefix}student_entries.monthly_status = ? THEN COALESCE({$prefix}student_entries.monthly_admission_fee, 0) ELSE 0 END)"
+            : '0';
+
+        $rows = DB::table('student_entries')
+            ->when($filters['from'] !== null, fn (Builder $q) => $q->where('student_entries.entry_time', '>=', $filters['from'].' 00:00:00'))
+            ->when($filters['to'] !== null, fn (Builder $q) => $q->where('student_entries.entry_time', '<=', $filters['to'].' 23:59:59'))
+            ->when($filters['center_ids'] !== [], fn (Builder $q) => $q->whereIn('student_entries.center_id', $filters['center_ids']))
+            ->selectRaw(
+                "{$prefix}student_entries.entry_type as entry_type, COUNT(*) as quantity, {$daily} as daily_fees, {$monthly} as monthly_fees",
+                $monthly === '0' ? [] : [MonthlySubscription::CHARGED],
+            )
+            ->groupBy('student_entries.entry_type')
+            ->orderBy('student_entries.entry_type')
+            ->get();
+
+        $result = [];
+
+        foreach ($rows as $row) {
+            $type = (int) $row->entry_type;
+            $quantity = (int) $row->quantity;
+
+            // Only daily fees and charged monthly subscriptions are income;
+            // every other type (free, course, hall, …) is counted at zero.
+            $total = match ($type) {
+                EntryType::Daily() => (int) $row->daily_fees,
+                EntryType::Monthly() => (int) $row->monthly_fees,
+                default => 0,
+            };
+
+            $nameKey = 'general.entry-types.'.$type;
+
+            $result[$type] = (object) [
+                'name' => trans()->has($nameKey) ? __($nameKey) : (string) $type,
+                'unit' => __('reports.archive.visit'),
+                // One price only when every visit paid the same fee.
+                'price' => $type === EntryType::Daily() && $quantity > 0 && $total % $quantity === 0 ? intdiv($total, $quantity) : ($total === 0 ? 0 : null),
+                'quantity' => $quantity,
+                'total' => $total,
+            ];
+        }
+
+        return $result;
+    }
+
+    /** @param  array{from: ?string, to: ?string, center_ids: int[]}  $filters */
+    protected function paidInvoices(array $filters): Builder
+    {
+        $prefix = DB::getTablePrefix();
+
+        return DB::table('invoices')
+            ->where('invoices.status', InvoiceStatus::Paid->value)
+            ->when($filters['from'] !== null, fn (Builder $q) => $q->whereRaw("DATE({$prefix}invoices.created_at) >= ?", [$filters['from']]))
+            ->when($filters['to'] !== null, fn (Builder $q) => $q->whereRaw("DATE({$prefix}invoices.created_at) <= ?", [$filters['to']]))
+            ->when($filters['center_ids'] !== [], fn (Builder $q) => $q->whereIn('invoices.center_id', $filters['center_ids']));
+    }
+
+    /**
      * @param  array<string, mixed>  $filters
      * @return array{from: ?string, to: ?string, center_ids: int[], movement: string, category: ?string}
      */
@@ -277,7 +590,7 @@ class FinanceReportService
 
     protected function isSalesCategory(?string $category): bool
     {
-        return $category !== null && in_array($category, self::SALES_CATEGORIES, true);
+        return $category === self::UNCLASSIFIED_INCOME || in_array($category, self::SALES_CATEGORIES, true);
     }
 
     protected function isExpenseCategory(?string $category): bool
@@ -294,7 +607,68 @@ class FinanceReportService
     /** @param  array{movement: string, category: ?string}  $filters */
     protected function includesExpenses(array $filters): bool
     {
-        return $filters['movement'] !== 'income' && ! $this->isSalesCategory($filters['category']);
+        return $filters['movement'] !== 'income' && ! $this->isSalesCategory($filters['category'])
+            && ! $this->isAdmissionCategory($filters['category']);
+    }
+
+    protected function isAdmissionCategory(?string $category): bool
+    {
+        return in_array($category, self::ADMISSION_CATEGORIES, true);
+    }
+
+    /** @param  array{movement: string, category: ?string}  $filters */
+    protected function includesInvoiceIncome(array $filters): bool
+    {
+        return $this->includesIncome($filters) && ! $this->isAdmissionCategory($filters['category']);
+    }
+
+    /**
+     * Admission fee kinds in the report => their fee column; none while a
+     * sales category is filtered, or before the columns exist.
+     *
+     * @param  array{movement: string, category: ?string}  $filters
+     * @return array<string, string>
+     */
+    protected function admissionKinds(array $filters): array
+    {
+        if (! $this->includesIncome($filters) || $this->isSalesCategory($filters['category'])) {
+            return [];
+        }
+
+        $kinds = [];
+
+        if (Schema::hasColumn('student_entries', 'daily_admission_fee')) {
+            $kinds[self::ADMISSION_DAILY] = 'daily_admission_fee';
+        }
+
+        if (Schema::hasColumn('student_entries', 'monthly_admission_fee')) {
+            $kinds[self::ADMISSION_MONTHLY] = 'monthly_admission_fee';
+        }
+
+        return $filters['category'] === null
+            ? $kinds
+            : array_intersect_key($kinds, [$filters['category'] => true]);
+    }
+
+    /**
+     * Entries whose admission fee of $kind counts as income under the filters:
+     * daily visits with a recorded fee, and monthly visits that paid the
+     * subscription (covered visits carry no fee).
+     *
+     * @param  array{from: ?string, to: ?string, center_ids: int[], movement: string, category: ?string}  $filters
+     */
+    protected function admissionQuery(array $filters, string $kind): Builder
+    {
+        $prefix = DB::getTablePrefix();
+        $daily = $kind === self::ADMISSION_DAILY;
+
+        return DB::table('student_entries')
+            ->where('student_entries.entry_type', $daily ? EntryType::Daily() : EntryType::Monthly())
+            ->whereNotNull($daily ? 'student_entries.daily_admission_fee' : 'student_entries.monthly_admission_fee')
+            ->when(! $daily, fn (Builder $q) => $q->where('student_entries.monthly_status', MonthlySubscription::CHARGED))
+            ->when($filters['from'] !== null, fn (Builder $q) => $q->where('student_entries.entry_time', '>=', $filters['from'].' 00:00:00'))
+            ->when($filters['to'] !== null, fn (Builder $q) => $q->where('student_entries.entry_time', '<=', $filters['to'].' 23:59:59'))
+            ->when($filters['center_ids'] !== [], fn (Builder $q) => $q->whereIn('student_entries.center_id', $filters['center_ids']));
     }
 
     /**
@@ -320,8 +694,8 @@ class FinanceReportService
                 ->leftJoin('services', 'services.id', '=', 'invoice_items.service_id')
                 ->leftJoin('service_categories', 'service_categories.id', '=', 'services.category_id')
                 ->whereRaw(
-                    "COALESCE({$prefix}inventory_items.category, {$prefix}service_categories.name, ?) = ?",
-                    [self::UNCATEGORIZED, $filters['category']],
+                    "COALESCE(NULLIF(TRIM({$prefix}inventory_items.category), ''), NULLIF(TRIM({$prefix}service_categories.name), ''), ?) = ?",
+                    [self::UNCLASSIFIED_INCOME, $filters['category']],
                 );
         }
 

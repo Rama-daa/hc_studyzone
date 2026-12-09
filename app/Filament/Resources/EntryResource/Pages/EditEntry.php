@@ -7,6 +7,7 @@ use Filament\Schemas\Components\Fieldset;
 use Carbon\Carbon;
 use App\Enums\EntryPurpose;
 use Illuminate\Database\Eloquent\Model;
+use App\Services\EntryInvoiceService;
 use Filament\Actions\DeleteAction;
 use App\Enums\Roles;
 use App\Filament\Resources\EntryResource;
@@ -27,6 +28,7 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Livewire\Attributes\On;
 
 class EditEntry extends EditRecord
@@ -146,14 +148,29 @@ class EditEntry extends EditRecord
     // التعامل مع عملية الحفظ في قاعدة البيانات
     protected function handleRecordUpdate(Model $record, array $data): Model
     {
-        $centerId = $data['center_id'] ?? auth()->user()->center_id;
+        $user = auth()->user();
+        $centerId = $user->role === Roles::CenterAdmin() ? $user->center_id : ($data['center_id'] ?? $user->center_id);
 
-        $record->update([
-            'center_id' => $centerId,
-            'entry_type' => $data['entry_type'],
-            'purpose' => $data['purpose'],
-            'entry_time' => $data['entry_time'],
-        ]);
+        if ($user->role === Roles::CityAdmin()) {
+            abort_unless($user->city_id && Center::query()->whereKey($centerId)->where('city_id', $user->city_id)->exists(), 403);
+        }
+
+        if (\App\Models\LockedMonth::isLocked($data['entry_time'])) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'data.entry_time' => __('general.messages.month_locked_body'),
+            ]);
+        }
+
+        DB::transaction(function () use ($record, $data, $centerId): void {
+            $record->update([
+                'center_id' => $centerId,
+                'entry_type' => $data['entry_type'],
+                'purpose' => $data['purpose'],
+                'entry_time' => $data['entry_time'],
+            ]);
+
+            app(EntryInvoiceService::class)->sync($record);
+        }, 3);
 
         // ⚠️ IMPORTANT: We removed the services saving logic from here because
         // the form schema no longer contains the 'services' repeater and 'day_services' checkbox list.
@@ -166,7 +183,7 @@ class EditEntry extends EditRecord
     protected function getHeaderActions(): array
     {
         return [
-            DeleteAction::make(),
+            DeleteAction::make()->authorize(fn (): bool => EntryResource::canDelete($this->getRecord())),
         ];
     }
 

@@ -5,11 +5,11 @@ namespace App\Filament\Resources;
 use App\Enums\InvoiceStatus;
 use App\Enums\PaymentMethod;
 use App\Enums\Roles;
+use App\Enums\UserPermission;
 use App\Filament\Resources\InvoiceResource\Pages\CreateInvoice;
 use App\Filament\Resources\InvoiceResource\Pages\EditInvoice;
 use App\Filament\Resources\InvoiceResource\Pages\ListInvoices;
 use App\Filament\Resources\InvoiceResource\Pages\ViewInvoice;
-use App\Models\Center;
 use App\Models\InventoryItem;
 use App\Models\Invoice;
 use App\Models\LockedMonth;
@@ -98,16 +98,16 @@ class InvoiceResource extends Resource
     public static function form(Schema $schema): Schema
     {
         $user = Auth::user();
-        $isGeneralAdmin = $user->role === Roles::GeneralAdmin();
+        $canSelectCenter = in_array($user->role, [Roles::GeneralAdmin(), Roles::CityAdmin()], true);
 
         return $schema
             ->components([
                 Section::make(__('invoices.sections.details'))
                     ->schema([
-                        $isGeneralAdmin
+                        $canSelectCenter
                             ? Select::make('center_id')
                                 ->label(__('invoices.fields.center'))
-                                ->options(fn () => Center::where('is_active', true)->orderBy('order')->pluck('name', 'id'))
+                                ->options(fn () => FinanceAccess::centerQuery($user)->where('is_active', true)->orderBy('order')->pluck('name', 'id'))
                                 ->searchable()
                                 ->preload()
                                 ->required()
@@ -124,7 +124,7 @@ class InvoiceResource extends Resource
                             ->label(__('invoices.fields.student'))
                             ->searchable()
                             // Search server-side: students are too many to preload.
-                            ->getSearchResultsUsing(fn (string $search): array => Student::query()
+                            ->getSearchResultsUsing(fn (string $search): array => self::studentQuery()
                                 ->where(function ($query) use ($search): void {
                                     $query->where('firstname', 'like', "%{$search}%")
                                         ->orWhere('lastname', 'like', "%{$search}%")
@@ -137,10 +137,10 @@ class InvoiceResource extends Resource
                                     $student->id => $student->getFilamentName(),
                                 ])
                                 ->all())
-                            ->getOptionLabelUsing(fn ($value): ?string => Student::find($value)?->getFilamentName())
+                            ->getOptionLabelUsing(fn ($value): ?string => self::studentQuery()->find($value)?->getFilamentName())
                             ->live()
                             ->afterStateUpdated(function (Set $set, ?string $state): void {
-                                if ($state && ($student = Student::find($state))) {
+                                if ($state && ($student = self::studentQuery()->find($state))) {
                                     $set('beneficiary_name', $student->getFilamentName());
                                 }
                             }),
@@ -363,13 +363,22 @@ class InvoiceResource extends Resource
             ])->columns(1);
     }
 
+    /** @return Builder<Student> */
+    public static function studentQuery(): Builder
+    {
+        $user = Auth::user();
+
+        return Student::query()->when($user->role === Roles::CityAdmin(), fn (Builder $query) => $query
+            ->where(fn (Builder $query) => $query
+                ->whereHas('street', fn (Builder $street) => $street->where('city_id', $user->city_id))
+                ->orWhereHas('entries.center', fn (Builder $center) => $center->where('city_id', $user->city_id))));
+    }
+
     public static function table(Table $table): Table
     {
         $user = Auth::user();
         $isGeneralAdmin = $user->role === Roles::GeneralAdmin();
         $isCenterAdmin = $user->role === Roles::CenterAdmin();
-        // Cashiers collect too — but never cancel (that stays GeneralAdmin-only).
-        $canCollect = $isGeneralAdmin || $isCenterAdmin || $user->role === Roles::Cashier();
 
         return $table
             ->defaultSort('created_at', 'desc')
@@ -440,7 +449,7 @@ class InvoiceResource extends Resource
 
                 SelectFilter::make('center_id')
                     ->label(__('invoices.fields.center'))
-                    ->options(fn () => Center::orderBy('order')->pluck('name', 'id'))
+                    ->options(fn () => FinanceAccess::centerQuery($user)->orderBy('order')->pluck('name', 'id'))
                     ->multiple()
                     ->hidden($isCenterAdmin),
 
@@ -468,7 +477,9 @@ class InvoiceResource extends Resource
                     ->color('success')
                     ->requiresConfirmation()
                     ->modalDescription(__('invoices.messages.collect_confirm'))
-                    ->visible(fn (Invoice $record): bool => $canCollect
+                    ->authorize(fn (Invoice $record): bool => static::canView($record)
+                        && FinanceAccess::permits(UserPermission::CollectInvoice, $record))
+                    ->visible(fn (Invoice $record): bool => FinanceAccess::permits(UserPermission::CollectInvoice, $record)
                         && $record->status === InvoiceStatus::Unpaid
                         && ! LockedMonth::isLocked(now())
                         && ! LockedMonth::isLocked($record->created_at))
@@ -495,7 +506,9 @@ class InvoiceResource extends Resource
                     ->color('danger')
                     ->requiresConfirmation()
                     ->modalDescription(__('invoices.messages.cancel_confirm'))
-                    ->visible(fn (Invoice $record): bool => $isGeneralAdmin
+                    ->authorize(fn (Invoice $record): bool => static::canView($record)
+                        && FinanceAccess::permits(UserPermission::CancelInvoice, $record))
+                    ->visible(fn (Invoice $record): bool => FinanceAccess::permits(UserPermission::CancelInvoice, $record)
                         && $record->status !== InvoiceStatus::Cancelled
                         && ! LockedMonth::isLocked(now())
                         && ! LockedMonth::isLocked($record->created_at))
@@ -518,7 +531,7 @@ class InvoiceResource extends Resource
 
                 EditAction::make()
                     ->label(__('invoices.actions.edit'))
-                    ->visible(fn (Invoice $record): bool => static::canEdit($record)),
+                    ->authorize(fn (Invoice $record): bool => static::canEdit($record)),
             ])
             ->toolbarActions([]);
     }
@@ -535,33 +548,27 @@ class InvoiceResource extends Resource
 
     public static function canViewAny(): bool
     {
-        return FinanceAccess::allowed() && in_array(Auth::user()->role, [
-            Roles::GeneralAdmin(),
-            Roles::CityAdmin(),
-            Roles::CenterAdmin(),
-            Roles::Observer(),
-            Roles::Cashier(),
-        ], true);
+        return FinanceAccess::permits(UserPermission::ViewInvoices);
+    }
+
+    public static function canView(Model $record): bool
+    {
+        return FinanceAccess::permits(UserPermission::ViewInvoices, $record);
     }
 
     public static function canCreate(): bool
     {
-        return FinanceAccess::allowed() && in_array(Auth::user()->role, [
-            Roles::GeneralAdmin(),
-            Roles::CenterAdmin(),
-        ], true) && ! LockedMonth::isLocked(now());
+        // Cashiers issue invoices from the point of sale only, not this manual form.
+        return static::canViewAny() && FinanceAccess::permits(UserPermission::CreateInvoice)
+            && Auth::user()->role !== Roles::Cashier()
+            && ! LockedMonth::isLocked(now());
     }
 
     public static function canEdit(Model $record): bool
     {
-        $user = Auth::user();
-
-        if (! FinanceAccess::allowed($user)
-            || ! in_array($user->role, [Roles::GeneralAdmin(), Roles::CenterAdmin()], true)) {
-            return false;
-        }
-
-        return $record->status === InvoiceStatus::Unpaid
+        return static::canView($record)
+            && FinanceAccess::permits(UserPermission::EditInvoice, $record)
+            && $record->status === InvoiceStatus::Unpaid
             && ! LockedMonth::isLocked($record->created_at);
     }
 
@@ -582,7 +589,7 @@ class InvoiceResource extends Resource
      */
     public static function inventoryOptionsFor(int|string|null $centerId): array
     {
-        if (! $centerId) {
+        if (! $centerId || ! FinanceAccess::canUseCenter(Auth::user(), (int) $centerId)) {
             return [];
         }
 
@@ -605,7 +612,7 @@ class InvoiceResource extends Resource
      */
     public static function serviceOptionsFor(int|string|null $centerId): array
     {
-        if (! $centerId) {
+        if (! $centerId || ! FinanceAccess::canUseCenter(Auth::user(), (int) $centerId)) {
             return [];
         }
 
@@ -623,7 +630,7 @@ class InvoiceResource extends Resource
     /** Snapshot unit price for one line, or null when it cannot be resolved. */
     public static function unitPriceFor(string $kind, int|string|null $id, int|string|null $centerId): ?int
     {
-        if (! $id || ! $centerId) {
+        if (! $id || ! $centerId || ! FinanceAccess::canUseCenter(Auth::user(), (int) $centerId)) {
             return null;
         }
 

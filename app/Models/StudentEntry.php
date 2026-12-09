@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\InvoiceStatus;
 use App\Traits\ActivityLog;
 use Illuminate\Database\Eloquent\Concerns\HasVersion4Uuids as HasUuids;
 
@@ -9,6 +10,8 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 
 class StudentEntry extends Model
@@ -20,7 +23,7 @@ class StudentEntry extends Model
     protected $casts = [
         'entry_time' => 'datetime',
     ];
-    protected $guarded = [];
+    protected $guarded = ['daily_admission_fee', 'monthly_status', 'monthly_admission_fee'];
 
     public function student(): BelongsTo
     {
@@ -32,21 +35,83 @@ class StudentEntry extends Model
         return $this->belongsTo(Center::class);
     }
 
+    protected static function booted(): void
+    {
+        static::updating(function (StudentEntry $entry): void {
+            if (($entry->isDirty('center_id') || $entry->isDirty('student_id')
+                || ($entry->isDirty('entry_time') && $entry->getOriginal('entry_time')->toDateString() !== $entry->entry_time->toDateString()))
+                && $entry->purchasedLines()->whereHas('invoice', fn ($query) => $query->where('status', InvoiceStatus::Paid->value))->exists()) {
+                throw ValidationException::withMessages(['entry' => __('pos.errors.entry_has_sales')]);
+            }
+        });
+
+        // The entry invoice must not outlive its entry: once the entry (and,
+        // by cascade, its services) is gone, its money must leave the reports.
+        static::deleting(function (StudentEntry $entry): void {
+            if ($entry->purchasedLines()->whereHas('invoice', fn ($query) => $query->where('status', InvoiceStatus::Paid->value))->exists()) {
+                throw ValidationException::withMessages(['entry' => __('pos.errors.entry_has_sales')]);
+            }
+
+            $entry->invoices()
+                ->where('status', '!=', InvoiceStatus::Cancelled->value)
+                ->get()
+                ->each(function (Invoice $invoice): void {
+                    $invoice->status = InvoiceStatus::Cancelled;
+                    $invoice->save();
+                });
+        });
+    }
+
+    public function delete(): ?bool
+    {
+        return DB::transaction(fn () => parent::delete(), 3);
+    }
+
+    public function purchasedLines(): HasMany
+    {
+        return $this->hasMany(InvoiceItem::class, 'visit_id');
+    }
+
+    /** The student's entry today at a center (latest, if several). */
+    public static function todayFor(string $studentId, int $centerId, bool $lock = false): ?self
+    {
+        return static::query()
+            ->where('student_id', $studentId)
+            ->where('center_id', $centerId)
+            ->whereDate('entry_time', today())
+            ->latest('entry_time')
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+    }
+
+    /** Invoices generated from this entry's services (see EntryInvoiceService). */
+    public function invoices(): HasMany
+    {
+        return $this->hasMany(Invoice::class, 'entry_id');
+    }
+
     public function services(): HasMany
     {
         return $this->hasMany(EntryService::class, 'entry_id');
     }
 
+    /** Services plus the admission fee (daily fee, or a paid monthly subscription). */
     public function getTotalAmountAttribute(): int
     {
-        return $this->services->sum('total');
+        return (int) $this->services->sum('total') + (int) $this->admission_fee;
+    }
+
+    public function getAdmissionFeeAttribute(): ?int
+    {
+        $fee = $this->attributes['daily_admission_fee'] ?? $this->attributes['monthly_admission_fee'] ?? null;
+
+        return $fee === null ? null : (int) $fee;
     }
 
  public function getServicesListAttribute(): string
 {
-    return $this->services()
-        ->with('service')
-        ->get()
+    // Uses the loaded relation, so the entries table does not query per row.
+    return $this->loadMissing('services.service')->services
         ->groupBy(fn ($item) => $item->service->reference_column_name)
         ->map(function ($group, $referenceColumnName) {
             return match ($referenceColumnName) {
